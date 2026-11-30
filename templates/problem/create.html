@@ -27,11 +27,23 @@
                 <input id="package" name="package" type="file" accept=".zip">
                 <button type="submit" name="action" value="load_package" formnovalidate>Điền dữ liệu từ ZIP</button>
             </p>
-            <p class="helptext">statement.md, editorial.md, solution.cpp và tests/*.in, tests/*.out. Chưa tạo bài cho đến khi bấm Tạo.</p>
+            <p class="helptext">statement.md, editorial.md, solution.cpp và tests/*.in, tests/*.out; tuỳ chọn manifest.json (gói v2, xem docs/problem-package-v2.md). Chưa tạo bài cho đến khi bấm Tạo.</p>
         {% endif %}
         {% if package_draft %}
             <input type="hidden" name="package_id" value="{{ package_draft.pk }}">
-            <p>Đã nhận {{ package_draft.manifest.tests|length }} cặp test. Có thể sửa nội dung bên dưới trước khi tạo.</p>
+            <p>Đã nhận {{ package_draft.manifest.tests|length }} cặp test{% if package_draft.manifest.package_version == 2 %} (manifest.json, checker <code>{{ package_checker }}</code>){% endif %}. Có thể sửa nội dung bên dưới trước khi tạo.</p>
+            {% if package_origin.url %}
+                <p class="helptext">Nguồn: <a href="{{ package_origin.url }}" rel="noopener noreferrer" target="_blank">{{ package_origin.url }}</a>{% if package_origin.exported_at %} ({{ package_origin.exported_at }}){% endif %}</p>
+            {% endif %}
+            {% if package_warnings %}
+                <div class="alert alert-warning">
+                    {% for warning in package_warnings %}<div>{{ warning }}</div>{% endfor %}
+                </div>
+            {% endif %}
+            {% if package_ready %}
+                <p><button type="submit" name="action" value="import_package" class="button" formnovalidate>Import ngay</button>
+                    <span class="helptext">Tạo bài (private) với đúng dữ liệu từ manifest, không cần sửa form.</span></p>
+            {% endif %}
         {% endif %}
         <table class="django-as-table">{{ form.as_table() }}</table>
         {% if package_draft %}

@@ -2,11 +2,14 @@ import hashlib
 import re
 import stat
 import zipfile
+from decimal import Decimal
 from pathlib import PurePosixPath
 
 from django.conf import settings
 
 from judge.problem_authoring.types import AuthoringError, CaseSpec, PackageManifest
+from judge.utils.problem_manifest import CHECKER_NAME, MANIFEST_NAME, ManifestError, load_manifest, \
+    statement_warnings, validate_manifest
 
 
 def _error(message):
@@ -29,6 +32,38 @@ def _pair_cases(names):
         raise _error('Missing input/output pairs: ' + (missing or '(no tests)'))
     return [CaseSpec(name + '.in', name + '.out', index)
             for index, name in enumerate(sorted(inputs, key=_natural_key), 1)]
+
+
+def _apply_manifest(fields, texts, tests, cases):
+    """Merge a v2 manifest into authoring fields; see docs/problem-package-v2.md."""
+    try:
+        checked = validate_manifest(load_manifest(texts[MANIFEST_NAME]), test_files=set(tests),
+                                    has_checker_file=CHECKER_NAME in texts)
+    except ManifestError as exc:
+        raise _error(str(exc)) from exc
+    manifest = checked['manifest']
+    warnings = statement_warnings(manifest, name=fields.get('name'), time_limit=fields.get('time_limit'),
+                                  memory_mb=fields['memory_limit'] // 1024 if 'memory_limit' in fields else None)
+    for key in ('name', 'time_limit', 'code', 'points', 'partial', 'source'):
+        if key in manifest:
+            fields[key] = manifest[key]
+    if 'memory_limit' in manifest:
+        fields['memory_limit'] = manifest['memory_limit'] * 1024
+    fields['package_version'] = 2
+    fields['package_manifest'] = manifest
+    fields['checker'] = checked['checker']
+    package_cases = checked['cases']
+    if package_cases is not None:
+        if any(case['type'] != 'C' for case in package_cases):
+            warnings.append('manifest.tests: batches are only applied by the "Điền dữ liệu từ ZIP" import; '
+                            'the editor uses one case per test')
+        else:
+            cases = [CaseSpec(case['in'], case['out'], index, Decimal(case['points']), case['pretest'])
+                     for index, case in enumerate(package_cases, 1)]
+    if checked['checker']['name'] != 'standard':
+        warnings.append('manifest.checker: set the "%s" checker in the test data editor after saving'
+                        % checked['checker']['name'])
+    return cases, warnings
 
 
 def _root(files, full):
@@ -108,6 +143,11 @@ def _inspect(stream, *, full):
             files = _archive_files(archive)
             root = _root(files, full)
             text_names = {'statement.md', 'editorial.md', 'solution.cpp'} if full else set()
+            if full:
+                if any(name.rsplit('/', 1)[-1] == MANIFEST_NAME and name != root + MANIFEST_NAME for name in files):
+                    raise _error('manifest.json: must be next to statement.md')
+                if root + MANIFEST_NAME in files:
+                    text_names |= {MANIFEST_NAME, CHECKER_NAME}
             tests = []
             texts = {}
             expanded = 0
@@ -135,7 +175,9 @@ def _inspect(stream, *, full):
                             raise _error('Expanded ZIP exceeds size limit.')
                         if is_text:
                             chunks.append(chunk)
-                if is_text:
+                if is_text and relative == MANIFEST_NAME:
+                    texts[relative] = b''.join(chunks)
+                elif is_text:
                     texts[relative] = b''.join(chunks).decode('utf-8-sig')
                 else:
                     tests.append(relative)
@@ -156,13 +198,18 @@ def _inspect(stream, *, full):
                 if memory:
                     fields['memory_limit'] = int(memory.group(1)) * 1024
                 if 'editorial.md' in texts:
+                    if MANIFEST_NAME in texts and not texts['editorial.md'].strip():
+                        raise _error('Empty required file: editorial.md')
                     fields['editorial'] = texts['editorial.md']
                 if 'solution.cpp' in texts:
                     if not texts['solution.cpp'].strip():
                         raise _error('Empty source file: solution.cpp')
                     source_name = root + 'solution.cpp'
             cases = _pair_cases(tests) if tests or not full else []
-            return PackageManifest('PACKAGE' if full else 'TESTS', fields, cases, source_name, [],
+            warnings = []
+            if full and MANIFEST_NAME in texts:
+                cases, warnings = _apply_manifest(fields, texts, tests, cases)
+            return PackageManifest('PACKAGE' if full else 'TESTS', fields, cases, source_name, warnings,
                                    digest.hexdigest(), compressed, expanded)
     except (zipfile.BadZipFile, UnicodeDecodeError, RuntimeError, NotImplementedError, EOFError) as exc:
         raise _error('Invalid ZIP or UTF-8 content.') from exc

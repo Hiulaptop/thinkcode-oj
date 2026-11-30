@@ -953,17 +953,59 @@ class ProblemCreate(PermissionRequiredMixin, TitleMixin, CreateView):
         record = getattr(self, 'package_draft', None) or self.get_package_draft()
         context['package_draft'] = record
         if record:
+            editorial = record.manifest['editorial']
             context['solution_formset'] = getattr(self, 'package_solutions', None) or \
                 ProposeProblemSolutionFormSet(instance=context['form'].instance, initial=[{
-                    'content': record.manifest['editorial'], 'publish_on': timezone.now().date(),
+                    'content': editorial, 'publish_on': timezone.now().date(),
                     'authors': [self.request.profile.pk], 'is_public': False,
-                }])
+                }] if editorial.strip() else [])
             context['reference_languages'] = Language.objects.filter(key__startswith='CPP')
-            context['reference_language'] = self.request.POST.get('reference_language', '')
+            resolved = record.manifest.get('resolved') or {}
+            context['reference_language'] = self.request.POST.get(
+                'reference_language', str(resolved['language']) if resolved.get('language') else '')
+            context['package_warnings'] = record.manifest.get('warnings') or []
+            context['package_origin'] = record.manifest.get('origin') or {}
+            context['package_checker'] = (record.manifest.get('checker') or {}).get('name', 'standard')
+            context['package_ready'] = self.package_ready(record)
         return context
 
+    @staticmethod
+    def package_ready(record):
+        """A v2 draft carries every required field, so it can be imported without editing the form."""
+        package = record.manifest.get('package_manifest') or {}
+        resolved = record.manifest.get('resolved') or {}
+        return (record.manifest.get('package_version') == 2 and not record.problem_id and
+                bool(record.manifest.get('name')) and record.manifest.get('time_limit') is not None and
+                all(key in package for key in ('code', 'points')) and bool(resolved.get('language')))
+
+    def package_form_data(self, record):
+        """Bound form data equivalent to submitting the prefilled Create form unchanged."""
+        from django.http import QueryDict
+        initial = self.get_initial()
+        data = QueryDict(mutable=True)
+        for name in ('code', 'name', 'time_limit', 'memory_limit', 'points', 'source', 'group', 'description'):
+            if initial.get(name) is not None:
+                data[name] = initial[name]
+        if initial.get('partial'):
+            data['partial'] = 'on'
+        types = initial.get('types')
+        data.setlist('types', types if isinstance(types, (list, tuple)) else [types])
+        for name in ('submission_source_visibility_mode', 'testcase_visibility_mode'):
+            data[name] = Problem._meta.get_field(name).default
+        prefix = ProposeProblemSolutionFormSet().prefix
+        editorial = record.manifest['editorial']
+        data.update({prefix + '-TOTAL_FORMS': '1' if editorial.strip() else '0', prefix + '-INITIAL_FORMS': '0',
+                     prefix + '-MIN_NUM_FORMS': '0', prefix + '-MAX_NUM_FORMS': '1000'})
+        if editorial.strip():
+            data.update({prefix + '-0-content': editorial,
+                         prefix + '-0-publish_on': timezone.now().date().isoformat()})
+            data.setlist(prefix + '-0-authors', [str(self.request.profile.pk)])
+        data['package_id'] = str(record.pk)
+        data['reference_language'] = str((record.manifest.get('resolved') or {}).get('language') or '')
+        return data
+
     def post(self, request, *args, **kwargs):
-        from judge.utils.problem_package_import import confirm_import, create_draft
+        from judge.utils.problem_package_import import confirm_import, create_draft, package_initial
         from judge.utils.problem_package import PackageValidationError
         self.object = None
         if request.POST.get('action') == 'load_package':
@@ -973,15 +1015,12 @@ class ProblemCreate(PermissionRequiredMixin, TitleMixin, CreateView):
                     raise ValidationError('Choose a ZIP file.')
                 self.package_draft = record = create_draft(request.user, request.FILES['package'])
                 initial = self.get_initial()
-                initial.update({
-                    'description': record.manifest['statement'], 'name': record.manifest['name'],
-                    'time_limit': record.manifest['time_limit'],
-                    'memory_limit': record.manifest['memory_mb'] * 1024 if record.manifest['memory_mb'] else None,
-                })
+                # Values typed before uploading survive unless manifest.json provides them (manifest > form).
                 for name in ('code', 'points', 'source', 'group', 'types', 'testers'):
                     if name in request.POST:
                         initial[name] = (request.POST.getlist(name) if name in ('types', 'testers') else
                                          request.POST[name])
+                initial.update(package_initial(record.manifest))
                 form = self.form_class(user=request.user, initial=initial)
             except (ValidationError, PackageValidationError, OSError) as exc:
                 form = self.get_form()
@@ -995,11 +1034,18 @@ class ProblemCreate(PermissionRequiredMixin, TitleMixin, CreateView):
         if record.problem_id:
             return HttpResponseRedirect(reverse('problem_edit', args=[record.problem.code]))
         self.package_draft = record
-        form = self.get_form()
-        self.package_solutions = ProposeProblemSolutionFormSet(request.POST, instance=form.instance)
+        if request.POST.get('action') == 'import_package':
+            # Same permission checks and validation as the Create button, using the manifest values unchanged.
+            data = self.package_form_data(record)
+            form = self.form_class(data=data, files=request.FILES, user=request.user)
+            self.package_solutions = ProposeProblemSolutionFormSet(data, instance=form.instance)
+            language_id = data['reference_language']
+        else:
+            form = self.get_form()
+            self.package_solutions = ProposeProblemSolutionFormSet(request.POST, instance=form.instance)
+            language_id = request.POST.get('reference_language', '')
         valid = form.is_valid()
         valid = self.package_solutions.is_valid() and valid
-        language_id = request.POST.get('reference_language', '')
         language = (Language.objects.filter(key__startswith='CPP', pk=language_id).first()
                     if language_id.isdigit() else None)
         if not language:
@@ -1065,9 +1111,8 @@ class ProblemCreate(PermissionRequiredMixin, TitleMixin, CreateView):
             initial['types'] = ProblemType.objects.order_by('id').first().pk
         record = self.get_package_draft()
         if record and not record.problem_id:
-            initial.update(description=record.manifest['statement'], name=record.manifest['name'],
-                           time_limit=record.manifest['time_limit'],
-                           memory_limit=record.manifest['memory_mb'] * 1024 if record.manifest['memory_mb'] else None)
+            from judge.utils.problem_package_import import package_initial
+            initial.update(package_initial(record.manifest))
         return initial
 
 
