@@ -60,12 +60,12 @@
                     <input type="hidden" name="legacy_package_id" value="{{ legacy_package_id }}">
                     <button name="action" value="adopt_legacy" type="submit" formnovalidate>Chuyển bản ZIP cũ vào trình soạn</button>
                 {% endif %}
-                <p>statement.md, editorial.md, solution.cpp, tests/*.in và tests/*.out. Chỉ statement.md bắt buộc.</p>
+                <p>statement.md, editorial.md, solution.cpp, tests/*.in và tests/*.out; tuỳ chọn manifest.json và checker.cpp (gói v2, xem docs/problem-package-v2.md). Chỉ statement.md bắt buộc.</p>
                 <p>{{ form.package_file.label_tag() }} {{ form.package_file }} {{ form.package_file.errors }}</p>
                 <button name="action" value="upload_package" type="submit" formnovalidate>Xem trước ZIP</button>
                 {% if form.package_upload_id.value() %}
                     <p>Chọn rõ các phần muốn thay thế; những phần còn lại giữ nguyên.</p>
-                    {% for name in ['replace_statement', 'replace_editorial', 'replace_tests', 'replace_reference'] %}
+                    {% for name in ['replace_statement', 'replace_metadata', 'replace_editorial', 'replace_tests', 'replace_reference'] %}
                         <p>{{ form[name] }} {{ form[name].label_tag() }}</p>
                     {% endfor %}
                     <button name="action" value="apply_package" type="submit" formnovalidate>Xác nhận áp dụng các phần đã chọn</button>
@@ -75,6 +75,11 @@
         {% if upload_preview %}
             <section aria-live="polite">
                 <p>Đã nhận {{ upload_preview.manifest.tests|length }} cặp test. Chưa thay bộ test đang hoạt động cho đến khi lưu và chuẩn bị thành công.</p>
+                {% if upload_preview.manifest.warnings %}
+                    <div class="alert alert-warning" role="status">
+                        {% for warning in upload_preview.manifest.warnings %}<div>{{ warning }}</div>{% endfor %}
+                    </div>
+                {% endif %}
                 <details><summary>Danh sách cặp test</summary>
                     <div class="authoring-tests-preview"><ol>
                     {% for case in upload_preview.manifest.tests %}<li>{{ case.input_file }} ↔ {{ case.output_file }}</li>{% endfor %}

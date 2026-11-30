@@ -70,10 +70,14 @@ def enqueue_import(pk):
 
 def package_initial(manifest):
     """Problem form values prefilled from a stored package draft (manifest > statement.md)."""
-    initial = {
-        'description': manifest['statement'], 'name': manifest['name'], 'time_limit': manifest['time_limit'],
-        'memory_limit': manifest['memory_mb'] * 1024 if manifest['memory_mb'] else None,
-    }
+    initial = {'description': manifest['statement']}
+    # Missing values (no manifest field and no statement.md match) keep the form defaults, e.g. 256 MB.
+    if manifest.get('name'):
+        initial['name'] = manifest['name']
+    if manifest.get('time_limit') is not None:
+        initial['time_limit'] = manifest['time_limit']
+    if manifest.get('memory_mb'):
+        initial['memory_limit'] = manifest['memory_mb'] * 1024
     package = manifest.get('package_manifest') or {}
     resolved = manifest.get('resolved') or {}
     for key in ('code', 'points', 'partial', 'source'):

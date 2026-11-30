@@ -5,6 +5,7 @@ See ``docs/problem-package-v2.md``. Everything here is pure (no database access)
 Errors are collected and reported together, one line per error, prefixed with the JSON path.
 """
 import json
+import math
 import re
 from datetime import datetime
 
@@ -35,7 +36,13 @@ def _is_int(value):
 
 
 def _is_number(value):
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    # Literals such as 1e400 overflow to inf; non-finite numbers cannot be stored in the database.
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _reject_constant(name):
+    # json.loads accepts NaN, Infinity and -Infinity by default; they are not valid JSON.
+    raise ValueError('non-finite constant %s' % name)
 
 
 def _fmt(value):
@@ -49,7 +56,7 @@ def load_manifest(raw):
     except UnicodeDecodeError:
         raise ManifestError(['manifest.json: must be UTF-8'])
     try:
-        data = json.loads(text)
+        data = json.loads(text, parse_constant=_reject_constant)
     except ValueError as exc:
         line, column = getattr(exc, 'lineno', None), getattr(exc, 'colno', None)
         where = ' at line %s column %s' % (line, column) if line is not None else ''

@@ -6,6 +6,7 @@ from datetime import timedelta
 from operator import itemgetter
 from random import randrange
 
+from django import forms
 from django.conf import settings
 from django.contrib.auth.mixins import LoginRequiredMixin, PermissionRequiredMixin
 from django.core.exceptions import ObjectDoesNotExist, PermissionDenied, ValidationError
@@ -966,17 +967,20 @@ class ProblemCreate(PermissionRequiredMixin, TitleMixin, CreateView):
             context['package_warnings'] = record.manifest.get('warnings') or []
             context['package_origin'] = record.manifest.get('origin') or {}
             context['package_checker'] = (record.manifest.get('checker') or {}).get('name', 'standard')
-            context['package_ready'] = self.package_ready(record)
+            context['package_ready'] = self.package_ready(record, context['form'])
         return context
 
-    @staticmethod
-    def package_ready(record):
-        """A v2 draft carries every required field, so it can be imported without editing the form."""
+    def package_ready(self, record, form):
+        """Whether "Import ngay" can submit the draft unchanged: a v2 manifest with code, points and
+        solution.language, and a value for every required field of the Create form."""
         package = record.manifest.get('package_manifest') or {}
         resolved = record.manifest.get('resolved') or {}
-        return (record.manifest.get('package_version') == 2 and not record.problem_id and
-                bool(record.manifest.get('name')) and record.manifest.get('time_limit') is not None and
-                all(key in package for key in ('code', 'points')) and bool(resolved.get('language')))
+        if (record.manifest.get('package_version') != 2 or record.problem_id or
+                not all(key in package for key in ('code', 'points')) or not resolved.get('language')):
+            return False
+        data = self.package_form_data(record)
+        return all(data.get(name) not in (None, '') for name, field in form.fields.items()
+                   if field.required and not isinstance(field, forms.FileField))
 
     def package_form_data(self, record):
         """Bound form data equivalent to submitting the prefilled Create form unchanged."""
@@ -1121,7 +1125,8 @@ class ProblemCreate(PermissionRequiredMixin, TitleMixin, CreateView):
             initial['types'] = ProblemType.objects.get(name='uncategorized').pk
         except ProblemType.DoesNotExist:
             initial['types'] = ProblemType.objects.order_by('id').first().pk
-        record = self.get_package_draft()
+        # During load_package the new draft is not in the request yet, only on self.package_draft.
+        record = getattr(self, 'package_draft', None) or self.get_package_draft()
         if record and not record.problem_id:
             from judge.utils.problem_package_import import package_initial
             initial.update(package_initial(record.manifest))

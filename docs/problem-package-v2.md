@@ -229,6 +229,12 @@ báo không chặn, ví dụ `manifest.time_limit (1) khác statement.md (2)`. C
 - Mã `code` bị trùng được báo bởi validation của form khi bấm Create, như hiện nay.
 - Mọi lỗi manifest được gom và báo trong một lần, mỗi lỗi một dòng có tiền tố
   đường dẫn JSON. OJ không dừng ở lỗi đầu tiên.
+- JSON chuẩn không có `NaN`, `Infinity`, `-Infinity`. Các hằng này bị từ chối
+  với đúng câu `manifest.json: invalid JSON` (không kèm vị trí), ở mọi cấp, kể cả
+  trong `x_labs`. Số tràn khi đọc thành float (ví dụ `1e400`, `-1e400`) không
+  phải số hữu hạn nên trường số báo lỗi của chính trường đó, ví dụ
+  `manifest.points: must be a number >= 0`,
+  `manifest.time_limit: must be between 0.01 and 60 seconds`.
 
 Ví dụ thông báo:
 
@@ -403,5 +409,15 @@ v1; `editorial.md` thành tuỳ chọn):
 - Validator dùng chung: `judge/utils/problem_manifest.py` (`load_manifest`, `validate_manifest`, `statement_warnings`, `resolve_references`). Cả `utils/problem_package.py::inspect_package` và `problem_authoring/packages.py::_inspect` đều gọi validator này.
 - Quy tắc từ chối file lạ (`Unsupported file`) và `editorial.md` tuỳ chọn chỉ áp dụng cho gói v2 trong luồng web; gói v1 giữ nguyên hành vi cũ.
 - `create_draft` lưu thêm `manifest["resolved"] = {"group": pk, "types": [pk...], "language": pk}` sau khi kiểm tra DB.
-- Nút **Import ngay** (`action=import_package`) chỉ hiện khi gói v2 có đủ `code`, `points`, `solution.language` và tên/giới hạn thời gian. Nút này gửi đúng dữ liệu đã điền sẵn qua cùng `ProblemEditForm`, `ProposeProblemSolutionFormSet` và `confirm_import`, nên vẫn cần `judge.add_problem` và `judge.import_problem_package`; mã trùng vẫn báo trên form.
-- Editor authoring hợp nhất (`problem_authoring`) đọc được manifest (tên, giới hạn, code, points, partial, source, test đơn có điểm/pretest) nhưng chưa áp batch hay checker khác `standard`; khi đó gói vẫn được nhận và có cảnh báo trong `warnings`.
+- Nút **Import ngay** (`action=import_package`) chỉ hiện khi gói v2 có `code`, `points`, `solution.language` (đã resolve) và mọi trường bắt buộc (trừ file) của form Create đều có giá trị trong dữ liệu nút sẽ gửi (`package_form_data`). Nút này gửi đúng dữ liệu đã điền sẵn qua cùng `ProblemEditForm`, `ProposeProblemSolutionFormSet` và `confirm_import`, nên vẫn cần `judge.add_problem` và `judge.import_problem_package`; mã trùng vẫn báo trên form.
+- `package_initial` chỉ ghi đè `name`, `time_limit`, `memory_limit` khi gói có giá trị (manifest hoặc regex statement). Thiếu cả hai thì giữ mặc định của form (`memory_limit` 256 MB), không ghi `None`.
+- Editor authoring hợp nhất (`problem_authoring`, bật bằng `PROBLEM_AUTHORING_ENABLED`) dùng `packages.py`. Gói v2 được kiểm tra bằng cùng validator; sau **Xem trước ZIP**, người dùng chọn rõ phần cần áp:
+  - **Thay đề bài**: `name`, `time_limit`, `memory_limit` (manifest > statement.md) và đề.
+  - **Thay thông tin bài từ manifest.json** (`replace_metadata`): `code`, `points`, `partial`, `source`, `group`, `types` (chỉ các key có trong manifest; trang tổ chức bỏ qua `types` vì form không có trường này). `group`/`types` được resolve trong DB; tên không tồn tại báo lỗi giống mục 5.
+  - **Thay bộ test**: test đơn kèm `points`/`pretest` từ `manifest.tests`, và checker nếu editor hỗ trợ.
+  - **Thay mã nguồn chuẩn**: `solution.cpp`, chọn sẵn runtime theo `solution.language`.
+- Giới hạn của editor (kiến trúc chỉ lưu tên checker, không lưu `checker_args` hay file checker, và chỉ có test đơn). Gói vẫn được nhận; trang xem trước hiện cảnh báo trong `warnings`, và phần đó cấu hình ở trang dữ liệu test nâng cao sau khi lưu:
+  - `tests` có batch: không áp; bộ test nhập thành test đơn, mỗi test 1 điểm. Cảnh báo `manifest.tests: trình soạn chưa hỗ trợ batch; ...`.
+  - checker `bridged`: không áp, dùng `standard`. Cảnh báo `manifest.checker: trình soạn chưa hỗ trợ checker "bridged"; ...`.
+  - `floats`/`floatsabs`/`floatsrel` có `precision` khác 6 (mặc định của judge): không áp, dùng `standard`. Cảnh báo `manifest.checker.precision: trình soạn chỉ dùng precision mặc định 6 ...`. Với `precision` 6 thì checker được áp.
+  - `standard`, `identical`, `linecount` luôn được áp.

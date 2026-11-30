@@ -12,6 +12,26 @@ from judge.utils.problem_manifest import CHECKER_NAME, MANIFEST_NAME, ManifestEr
     statement_warnings, validate_manifest
 
 
+# The unified editor stores only a checker name (no checker_args, no custom checker file) and one-case tests.
+EDITOR_CHECKERS = ('standard', 'floats', 'floatsabs', 'floatsrel', 'identical', 'linecount')
+DEFAULT_PRECISION = 6  # judge default for floats checkers when checker_args is empty
+BATCH_WARNING = ('manifest.tests: trình soạn chưa hỗ trợ batch; bộ test được nhập thành các test đơn, '
+                 'mỗi test 1 điểm. Sau khi lưu, cấu hình batch ở trang dữ liệu test nâng cao.')
+CHECKER_WARNING = ('manifest.checker: trình soạn chưa hỗ trợ checker "%s"; bộ test dùng checker standard. '
+                   'Sau khi lưu, cấu hình checker ở trang dữ liệu test nâng cao.')
+PRECISION_WARNING = ('manifest.checker.precision: trình soạn chỉ dùng precision mặc định 6 (gói khai báo %d), '
+                     'nên không áp checker này. Sau khi lưu, cấu hình checker ở trang dữ liệu test nâng cao.')
+
+
+def editor_checker(checker):
+    """Checker name the editor applies for a validated manifest checker ('standard' when it cannot)."""
+    if checker['name'] not in EDITOR_CHECKERS:
+        return 'standard'
+    if (checker['args'] or {}).get('precision', DEFAULT_PRECISION) != DEFAULT_PRECISION:
+        return 'standard'
+    return checker['name']
+
+
 def _error(message):
     return AuthoringError('invalid_package', message)
 
@@ -55,14 +75,15 @@ def _apply_manifest(fields, texts, tests, cases):
     package_cases = checked['cases']
     if package_cases is not None:
         if any(case['type'] != 'C' for case in package_cases):
-            warnings.append('manifest.tests: batches are only applied by the "Điền dữ liệu từ ZIP" import; '
-                            'the editor uses one case per test')
+            warnings.append(BATCH_WARNING)
         else:
             cases = [CaseSpec(case['in'], case['out'], index, Decimal(case['points']), case['pretest'])
                      for index, case in enumerate(package_cases, 1)]
-    if checked['checker']['name'] != 'standard':
-        warnings.append('manifest.checker: set the "%s" checker in the test data editor after saving'
-                        % checked['checker']['name'])
+    checker = checked['checker']
+    if checker['name'] not in EDITOR_CHECKERS:
+        warnings.append(CHECKER_WARNING % checker['name'])
+    elif (checker['args'] or {}).get('precision', DEFAULT_PRECISION) != DEFAULT_PRECISION:
+        warnings.append(PRECISION_WARNING % checker['args']['precision'])
     return cases, warnings
 
 
