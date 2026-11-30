@@ -36,8 +36,15 @@ def _is_int(value):
 
 
 def _is_number(value):
-    # Literals such as 1e400 overflow to inf; non-finite numbers cannot be stored in the database.
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    # Literals such as 1e400 overflow to inf, and integer literals too large for a float (e.g. 1 followed by
+    # 400 zeros) make math.isfinite raise OverflowError. Neither can be stored in a FloatField, so both are
+    # rejected, matching Labs where JSON.parse turns them into Infinity.
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 def _reject_constant(name):
