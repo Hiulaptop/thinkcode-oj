@@ -1009,7 +1009,7 @@ class ProblemCreate(PermissionRequiredMixin, TitleMixin, CreateView):
         from judge.utils.problem_package import PackageValidationError
         self.object = None
         if request.POST.get('action') == 'load_package':
-            form = self.form_class(user=request.user, initial=self.get_initial())
+            form = self.form_class(**self.unbound_form_kwargs(initial=self.get_initial()))
             try:
                 if 'package' not in request.FILES:
                     raise ValidationError('Choose a ZIP file.')
@@ -1021,7 +1021,7 @@ class ProblemCreate(PermissionRequiredMixin, TitleMixin, CreateView):
                         initial[name] = (request.POST.getlist(name) if name in ('types', 'testers') else
                                          request.POST[name])
                 initial.update(package_initial(record.manifest))
-                form = self.form_class(user=request.user, initial=initial)
+                form = self.form_class(**self.unbound_form_kwargs(initial=initial))
             except (ValidationError, PackageValidationError, OSError) as exc:
                 form = self.get_form()
                 form.is_valid()
@@ -1037,7 +1037,8 @@ class ProblemCreate(PermissionRequiredMixin, TitleMixin, CreateView):
         if request.POST.get('action') == 'import_package':
             # Same permission checks and validation as the Create button, using the manifest values unchanged.
             data = self.package_form_data(record)
-            form = self.form_class(data=data, files=request.FILES, user=request.user)
+            # get_form_kwargs keeps subclass kwargs (e.g. org_pk for organization problems).
+            form = self.form_class(**self.unbound_form_kwargs(data=data, files=request.FILES))
             self.package_solutions = ProposeProblemSolutionFormSet(data, instance=form.instance)
             language_id = data['reference_language']
         else:
@@ -1054,6 +1055,7 @@ class ProblemCreate(PermissionRequiredMixin, TitleMixin, CreateView):
         if valid:
             try:
                 with revisions.create_revision(atomic=True):
+                    self.prepare_package_problem(form.instance)
                     record = confirm_import(record.pk, request.user, {'language': language.pk},
                                             problem_form=form, solution_formset=self.package_solutions)
                     self.object = record.problem
@@ -1069,6 +1071,16 @@ class ProblemCreate(PermissionRequiredMixin, TitleMixin, CreateView):
         kwargs = super().get_form_kwargs()
         kwargs['user'] = self.request.user
         return kwargs
+
+    def unbound_form_kwargs(self, **overrides):
+        kwargs = self.get_form_kwargs()
+        kwargs.pop('data', None)
+        kwargs.pop('files', None)
+        kwargs.update(overrides)
+        return kwargs
+
+    def prepare_package_problem(self, problem):
+        """Hook to scope a package-imported problem before confirm_import saves it."""
 
     def get_title(self):
         return _('Creating new problem')
