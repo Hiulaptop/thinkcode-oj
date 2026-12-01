@@ -1,3 +1,4 @@
+import json
 import uuid
 
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -112,6 +113,95 @@ class AuthoringViewTest(AuthoringTestMixin, TestCase):
         self.assertContains(response, '# Imported title')
         self.assertContains(response, '# Edited editorial')
         self.assertFalse(Problem.objects.exists())
+
+    def v2_package(self, **manifest):
+        files = {'statement.md': '# Imported title', 'editorial.md': '# Imported editorial'}
+        for i in (1, 2, 3):
+            files['tests/%d.in' % i] = str(i)
+            files['tests/%d.out' % i] = str(i)
+        files['manifest.json'] = json.dumps(dict({'format': 'thinkalgo-problem-package', 'version': 2}, **manifest))
+        if manifest.get('checker', {}).get('name') == 'bridged':
+            files['checker.cpp'] = 'int main() {}'
+        return SimpleUploadedFile('package.zip', make_zip(files).getvalue())
+
+    def preview_and_apply(self, package, **choices):
+        from judge.models import ProblemAuthoringUpload
+        payload = self.payload()
+        payload.update(action='upload_package', package_file=package)
+        preview = self.client.post('/problems/create', payload)
+        self.assertEqual(preview.status_code, 200)
+        upload = ProblemAuthoringUpload.objects.get(kind='PACKAGE')
+        payload.pop('package_file')
+        payload.update(action='apply_package', package_upload_id=str(upload.pk), **choices)
+        response = self.client.post('/problems/create', payload)
+        self.assertEqual(response.status_code, 200)
+        return preview, response
+
+    def test_v2_package_applies_metadata_points_and_checker(self):
+        from judge.models import ProblemDataOperation
+        tests = [{'in': 'tests/%d.in' % i, 'out': 'tests/%d.out' % i, 'points': 10 * i, 'pretest': i == 1}
+                 for i in (1, 2, 3)]
+        package = self.v2_package(code='labsimported', points=42, partial=False, source='ThinkAlgo Labs',
+                                  checker={'name': 'floatsabs', 'precision': 6}, tests=tests)
+        preview, response = self.preview_and_apply(package, replace_metadata='on', replace_tests='on')
+        self.assertContains(preview, 'name="replace_metadata"')
+        data = response.context['form'].data
+        self.assertEqual(data['code'], 'labsimported')
+        self.assertEqual(data['points'], '42')
+        self.assertNotIn('partial', data)
+        self.assertEqual(data['source'], 'ThinkAlgo Labs')
+        self.assertEqual(data['checker'], 'floatsabs')
+        self.assertEqual(data['name'], 'View draft')
+        save = dict(data.lists())
+        save.update(action='save_draft')
+        save = {key: value if len(value) > 1 or key == 'types' else value[0] for key, value in save.items()}
+        for index, case in enumerate(response.context['testcase_forms'].initial):
+            for key, value in case.items():
+                save['testcases-%d-%s' % (index, key)] = 'on' if value is True else value
+            if not case.get('is_pretest'):
+                save.pop('testcases-%d-is_pretest' % index, None)
+        save.update({'testcases-TOTAL_FORMS': '3', 'testcases-INITIAL_FORMS': '3'})
+        response = self.client.post('/problems/create', save)
+        self.assertEqual(response.status_code, 302, getattr(response, 'context', None) and
+                         response.context['form'].errors)
+        problem = Problem.objects.get(code='labsimported')
+        self.assertEqual(problem.points, 42)
+        self.assertFalse(problem.partial)
+        self.assertEqual(problem.source, 'ThinkAlgo Labs')
+        config = ProblemDataOperation.objects.get().config
+        self.assertEqual(config['checker'], 'floatsabs')
+        self.assertEqual([(case['input_file'], case['points'], case['is_pretest']) for case in config['cases']],
+                         [('tests/1.in', '10', True), ('tests/2.in', '20', False), ('tests/3.in', '30', False)])
+
+    def test_v2_metadata_is_kept_unless_confirmed(self):
+        _, response = self.preview_and_apply(self.v2_package(code='labsimported', points=42),
+                                             replace_statement='on')
+        data = response.context['form'].data
+        self.assertEqual(data['code'], 'viewdraft')
+        self.assertEqual(data['points'], '100')
+
+    def test_v2_unsupported_batch_and_bridged_checker_are_warned(self):
+        tests = [{'in': 'tests/1.in', 'out': 'tests/1.out', 'points': 0},
+                 {'batch': [{'in': 'tests/2.in', 'out': 'tests/2.out'}, {'in': 'tests/3.in', 'out': 'tests/3.out'}],
+                  'points': 100}]
+        package = self.v2_package(checker={'name': 'bridged', 'type': 'testlib', 'file': 'checker.cpp'},
+                                  tests=tests)
+        preview, response = self.preview_and_apply(package, replace_tests='on')
+        for page in (preview, response):
+            self.assertContains(page, 'manifest.tests: trình soạn chưa hỗ trợ batch')
+            self.assertContains(page, 'manifest.checker: trình soạn chưa hỗ trợ checker &#34;bridged&#34;')
+        self.assertEqual(response.context['form'].data['checker'], 'standard')
+
+    def test_v2_float_checker_with_custom_precision_is_warned(self):
+        package = self.v2_package(checker={'name': 'floats', 'precision': 3})
+        preview, response = self.preview_and_apply(package, replace_tests='on')
+        self.assertContains(preview, 'manifest.checker.precision: trình soạn chỉ dùng precision mặc định 6')
+        self.assertNotEqual(response.context['form'].data.get('checker'), 'floats')
+
+    def test_v2_supported_checker_has_no_warning(self):
+        preview, response = self.preview_and_apply(self.v2_package(checker={'name': 'identical'}), replace_tests='on')
+        self.assertNotContains(preview, 'manifest.checker')
+        self.assertEqual(response.context['form'].data['checker'], 'identical')
 
     def test_user_without_permission_gets_403(self):
         user = create_user('viewer')
