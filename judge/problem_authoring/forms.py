@@ -73,6 +73,8 @@ class AuthoringMetadataForm(ProblemEditForm):
     request_token = forms.UUIDField(widget=forms.HiddenInput)
     accept_unverified = forms.BooleanField(required=False, label='Xác nhận công khai khi chưa kiểm chứng AC')
     replace_statement = forms.BooleanField(required=False, label='Thay đề bài')
+    replace_metadata = forms.BooleanField(required=False, label='Thay thông tin bài từ manifest.json '
+                                          '(mã, điểm, partial, nguồn, nhóm, dạng)')
     replace_editorial = forms.BooleanField(required=False, label='Thay editorial')
     replace_tests = forms.BooleanField(required=False, label='Thay bộ test')
     replace_reference = forms.BooleanField(required=False, label='Thay mã nguồn chuẩn')

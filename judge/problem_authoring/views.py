@@ -280,11 +280,16 @@ class ProblemAuthoringCreateView(LoginRequiredMixin, View):
                         data[name] = fields[name]
                 if 'memory_limit' in fields:
                     data['memory_mb'] = Decimal(fields['memory_limit']) / 1024
+            if data.get('replace_metadata') and fields.get('package_version') == 2:
+                self._apply_package_metadata(data, fields)
             if data.get('replace_editorial') and 'editorial' in fields:
                 data['editorial'] = fields['editorial']
             if data.get('replace_tests') and upload.manifest['tests']:
                 self._reset_testcases(data)
                 data['tests_upload_id'] = str(upload.pk)
+                if fields.get('package_version') == 2:
+                    from judge.problem_authoring.packages import editor_checker
+                    data['checker'] = editor_checker(fields['checker'])
             if data.get('replace_reference') and upload.manifest.get('source_name'):
                 import zipfile
                 with zipfile.ZipFile(upload_path(upload)) as archive:
@@ -292,8 +297,45 @@ class ProblemAuthoringCreateView(LoginRequiredMixin, View):
                         import io
                         reference = receive_upload(context, io.BytesIO(source.read()), 'SOURCE', problem_id=problem_id)
                 data['reference_upload_id'] = str(reference.pk)
+                language = (fields.get('package_manifest') or {}).get('solution', {}).get('language')
+                if language:
+                    self._apply_package_references(data, {'solution': {'language': language}})
         self.upload_preview = upload
         return self._render(self._form(data))
+
+    def _apply_package_metadata(self, data, fields):
+        """Copy manifest code/points/partial/source/group/types into the form (only keys the manifest has)."""
+        for name in ('code', 'source'):
+            if name in fields:
+                data[name] = fields[name]
+        if 'points' in fields:
+            data['points'] = str(fields['points'])
+        if 'partial' in fields:
+            if fields['partial']:
+                data['partial'] = 'on'
+            else:
+                data.pop('partial', None)
+        package = fields.get('package_manifest') or {}
+        references = {key: package[key] for key in ('group', 'types') if key in package}
+        if self.organization:
+            references.pop('types', None)  # organization problems have no global types field
+        self._apply_package_references(data, references)
+
+    @staticmethod
+    def _apply_package_references(data, references):
+        if not references:
+            return
+        from judge.utils.problem_manifest import ManifestError, resolve_references
+        try:
+            resolved = resolve_references(references)
+        except ManifestError as exc:
+            raise AuthoringError('invalid_package', str(exc)) from exc
+        if 'group' in resolved:
+            data['group'] = str(resolved['group'])
+        if 'types' in resolved:
+            data.setlist('types', [str(pk) for pk in resolved['types']])
+        if 'language' in resolved:
+            data['reference_language'] = str(resolved['language'])
 
     def _problem_action(self, context, data, action, form):
         if self.problem is None:

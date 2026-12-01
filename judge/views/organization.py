@@ -8,7 +8,7 @@ from django import forms
 from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth.mixins import LoginRequiredMixin, PermissionRequiredMixin
-from django.core.exceptions import ImproperlyConfigured, PermissionDenied
+from django.core.exceptions import ImproperlyConfigured, PermissionDenied, ValidationError
 from django.db import IntegrityError, transaction
 from django.db.models import Count, FilteredRelation, OuterRef, Q, Subquery, Sum
 from django.db.models.expressions import F, Value
@@ -958,13 +958,21 @@ class ProblemCreateOrganization(AdminOrganizationMixin, ProblemCreate):
     def get_initial(self):
         initial = super(ProblemCreateOrganization, self).get_initial()
         initial = initial.copy()
-        initial['code'] = ''.join(x for x in self.organization.slug.lower() if x.isalnum()) + '_'
+        if not initial.get('code'):  # keep a code from manifest.json so clean_code can check its prefix
+            initial['code'] = ''.join(x for x in self.organization.slug.lower() if x.isalnum()) + '_'
         return initial
 
     def get_form_kwargs(self):
         kwargs = super().get_form_kwargs()
         kwargs['org_pk'] = self.organization.pk
         return kwargs
+
+    def prepare_package_problem(self, problem):
+        if settings.VNOJ_QUOTA_ENFORCEMENT_ENABLED and not self.organization.can_create_problem():
+            raise ValidationError(_('This organization has reached its maximum number of problems (%d).')
+                                  % self.organization.max_problems)
+        problem.is_organization_private = True
+        problem.organization = self.organization
 
     def form_valid(self, form):
         if settings.VNOJ_QUOTA_ENFORCEMENT_ENABLED and not self.organization.can_create_problem():
