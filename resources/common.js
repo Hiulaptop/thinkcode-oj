@@ -232,8 +232,11 @@ $(function () {
     register_time($('.time-with-rel'));
 
     $('form').submit(function (evt) {
-        // Prevent multiple submissions of forms, see #565
-        $("button[type=submit], input[type=submit]").prop('disabled', true);
+        // Prevent multiple submissions of forms, see #565. Disable after the browser has built the form data:
+        // a button disabled synchronously here drops its own name=value (e.g. action=load_package).
+        setTimeout(function () {
+            $("button[type=submit], input[type=submit]").prop('disabled', true);
+        }, 0);
     });
 });
 

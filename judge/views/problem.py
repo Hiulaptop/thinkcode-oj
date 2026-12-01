@@ -1029,8 +1029,9 @@ class ProblemCreate(PermissionRequiredMixin, TitleMixin, CreateView):
             except (ValidationError, PackageValidationError, OSError) as exc:
                 form = self.get_form()
                 form.is_valid()
-                form.add_error(None, str(exc) if not isinstance(exc, OSError) else
-                               'Cannot store ZIP upload. Contact the administrator.')
+                if isinstance(exc, OSError):
+                    exc = 'Cannot store ZIP upload. Contact the administrator.'
+                form.add_error(None, exc.messages if isinstance(exc, ValidationError) else str(exc))
             return self.render_to_response(self.get_context_data(form=form))
         record = self.get_package_draft()
         if not record:
@@ -1068,7 +1069,7 @@ class ProblemCreate(PermissionRequiredMixin, TitleMixin, CreateView):
                     revisions.set_comment(_('Created on site'))
                 return HttpResponseRedirect(reverse('problem_edit', args=[record.problem.code]))
             except (ValidationError, PackageValidationError) as exc:
-                form.add_error(None, str(exc))
+                form.add_error(None, exc.messages if isinstance(exc, ValidationError) else str(exc))
         return self.render_to_response(self.get_context_data(form=form))
 
     def get_form_kwargs(self):
