@@ -149,3 +149,29 @@ class PackageImportTest(TestCase):
         self.assertEqual(record.state, 'FAILED')
         self.assertIsNone(record.submission_id)
         self.assertFalse(record.problem.is_public)
+
+    @patch('judge.tasks.problem_package.Submission.objects.create')
+    @patch('judge.tasks.problem_package.publish_problem_to_r2')
+    @patch('judge.tasks.problem_package.run_import.delay')
+    def test_publish_db_error_records_failed_outside_atomic_block(self, enqueue, publish, create_submission):
+        from django.db import DatabaseError, connection, transaction
+        from judge.tasks.problem_package import run_import
+        baseline_savepoints = len(connection.savepoint_ids)
+
+        def fake_publish(code, version=None):
+            self.assertEqual(len(connection.savepoint_ids), baseline_savepoints)
+            return {'version': version or 'test-release', 'sha256': 'a' * 64}
+
+        def fail_with_broken_tx(**kwargs):
+            transaction.set_rollback(True)
+            raise DatabaseError('Deadlock found when trying to get lock')
+
+        publish.side_effect = fake_publish
+        create_submission.side_effect = fail_with_broken_tx
+        record = create_draft(self.user, make_package())
+        confirm_import(record.pk, self.user, self.metadata)
+        with override_settings(BRIDGED_R2_PROBLEMS=True):
+            run_import(str(record.pk))
+        record.refresh_from_db()
+        self.assertEqual(record.state, 'FAILED')
+        self.assertIsNone(record.submission_id)
