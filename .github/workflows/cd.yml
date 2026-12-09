@@ -16,7 +16,11 @@ env:
 
 jobs:
   build:
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -56,28 +60,19 @@ jobs:
 
   deploy:
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, thinkcode-oj-local]
     environment: production
     permissions:
       contents: read
       packages: read
     steps:
-      - name: Checkout deployment config
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
-      - name: Install SSH key
-        env:
-          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
-        run: |
-          install -m 700 -d ~/.ssh
-          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy_key
-          chmod 600 ~/.ssh/deploy_key
-          ssh-keyscan -H '${{ secrets.DEPLOY_HOST }}' >> ~/.ssh/known_hosts
-      - name: Deploy image
+      - name: Deploy locally
+        shell: powershell
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_USER: ${{ github.actor }}
           IMAGE: ${{ needs.build.outputs.image }}
+          LOCAL_DEPLOY_DIR: ${{ vars.LOCAL_DEPLOY_DIR || 'D:\thinkalgo\thinkalgo-oj\local' }}
           PRODUCTION_ENV: ${{ secrets.PRODUCTION_ENV }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
@@ -91,88 +86,137 @@ jobs:
           USE_R2_MEDIA: ${{ vars.USE_R2_MEDIA }}
           BRIDGED_R2_PROBLEMS: ${{ vars.BRIDGED_R2_PROBLEMS }}
         run: |
-          R2_ENV="$(printf '%s\n' \
-            "R2_ACCESS_KEY_ID=$R2_ACCESS_KEY_ID" \
-            "R2_SECRET_ACCESS_KEY=$R2_SECRET_ACCESS_KEY" \
-            "R2_ACCOUNT_ID=$R2_ACCOUNT_ID" \
-            "R2_ENDPOINT_URL=$R2_ENDPOINT_URL" \
-            "R2_MEDIA_BUCKET=$R2_MEDIA_BUCKET" \
-            "R2_PROBLEMS_BUCKET=$R2_PROBLEMS_BUCKET" \
-            "R2_BACKUPS_BUCKET=$R2_BACKUPS_BUCKET" \
-            "R2_MEDIA_CUSTOM_DOMAIN=$R2_MEDIA_CUSTOM_DOMAIN" \
-            "R2_MEDIA_PRIVATE=$R2_MEDIA_PRIVATE" \
-            "USE_R2_MEDIA=$USE_R2_MEDIA" \
-            "BRIDGED_R2_PROBLEMS=$BRIDGED_R2_PROBLEMS")"
-          ENV_B64="$(printf '%s\n%s' "$PRODUCTION_ENV" "$R2_ENV" | base64 -w0)"
-          COMPOSE_B64="$(base64 -w0 docker-compose.production.yml)"
-          {
-            printf '%s\n' "$GHCR_TOKEN"
-            printf '%s\n' "$ENV_B64"
-            printf '%s\n' "$COMPOSE_B64"
-            cat <<'REMOTE_SCRIPT'
-          set -euo pipefail
+          $ErrorActionPreference = 'Stop'
 
-          DEPLOY_DIR=/tmp/thinkcode-deploy
-          COMPOSE_FILE="$DEPLOY_DIR/docker-compose.production.yml"
-          ENV_FILE="$DEPLOY_DIR/production.env"
-          STATIC_DIR=/var/www/thinkcodeoj/static
-          PASSTHROUGH_DIR=/var/www/thinkcodeoj/static-passthrough
-          ICONS_DIR=/var/www/thinkcodeoj/icons
-          container=""
-
-          cleanup() {
-            if [ -n "$container" ]; then
-              docker rm -f "$container" >/dev/null 2>&1 || true
-            fi
-            rm -rf "$DEPLOY_DIR"
+          function Invoke-Docker {
+            param([Parameter(ValueFromRemainingArguments = $true)][string[]]$DockerArgs)
+            & docker @DockerArgs
+            if ($LASTEXITCODE -ne 0) {
+              throw "docker $($DockerArgs -join ' ') failed with exit code $LASTEXITCODE"
+            }
           }
 
-          mkdir -p "$DEPLOY_DIR"
-          chmod 700 "$DEPLOY_DIR"
-          printf '%s' "$COMPOSE_B64" | base64 -d > "$COMPOSE_FILE"
-          printf '%s' "$ENV_B64" | base64 -d > "$ENV_FILE"
-          chmod 600 "$ENV_FILE"
-          trap cleanup EXIT
+          $deployDir = $env:LOCAL_DEPLOY_DIR
+          $composeFile = Join-Path $deployDir 'docker-compose.yml'
+          $dataDir = Join-Path $deployDir 'data'
+          if (-not (Test-Path $composeFile)) {
+            throw "Compose file not found: $composeFile"
+          }
 
-          export IMAGE_TAG="$1"
-          export DEPLOY_ENV_FILE="$ENV_FILE"
+          $tmpDir = Join-Path $env:RUNNER_TEMP "thinkcode-deploy-$($env:GITHUB_RUN_ID)-$($env:GITHUB_RUN_ATTEMPT)"
+          New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+          $envFile = Join-Path $tmpDir 'production.env'
+          $cid = $null
 
-          docker pull "$IMAGE_TAG"
-          # Initialize the private bind mount using the runtime image's UID/GID.
-          # Docker otherwise creates the host directory as root:root (0755).
-          docker run --rm --user root \
-            -v /var/www/thinkcodeoj/private-imports:/private-problem-imports \
-            "$IMAGE_TAG" sh -c 'chown "$(id -u dmoj):$(id -g dmoj)" /private-problem-imports && chmod 0700 /private-problem-imports'
-          docker run --rm --network host --env-file "$ENV_FILE" \
-            "$IMAGE_TAG" python3 manage.py check --deploy --fail-level ERROR
-          docker run --rm --network host --env-file "$ENV_FILE" \
-            "$IMAGE_TAG" python3 manage.py migrate --noinput
+          try {
+            $prodEnv = ($env:PRODUCTION_ENV -replace "`r`n", "`n" -replace "`r", "`n").TrimEnd("`n")
+            $r2Lines = @(
+              "R2_ACCESS_KEY_ID=$($env:R2_ACCESS_KEY_ID)"
+              "R2_SECRET_ACCESS_KEY=$($env:R2_SECRET_ACCESS_KEY)"
+              "R2_ACCOUNT_ID=$($env:R2_ACCOUNT_ID)"
+              "R2_ENDPOINT_URL=$($env:R2_ENDPOINT_URL)"
+              "R2_MEDIA_BUCKET=$($env:R2_MEDIA_BUCKET)"
+              "R2_PROBLEMS_BUCKET=$($env:R2_PROBLEMS_BUCKET)"
+              "R2_BACKUPS_BUCKET=$($env:R2_BACKUPS_BUCKET)"
+              "R2_MEDIA_CUSTOM_DOMAIN=$($env:R2_MEDIA_CUSTOM_DOMAIN)"
+              "R2_MEDIA_PRIVATE=$($env:R2_MEDIA_PRIVATE)"
+              "USE_R2_MEDIA=$($env:USE_R2_MEDIA)"
+              "BRIDGED_R2_PROBLEMS=$($env:BRIDGED_R2_PROBLEMS)"
+            ) -join "`n"
+            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+            [System.IO.File]::WriteAllText($envFile, "$prodEnv`n$r2Lines`n", $utf8NoBom)
 
-          mkdir -p "$STATIC_DIR" "$PASSTHROUGH_DIR" "$ICONS_DIR"
-          container="$(docker create "$IMAGE_TAG")"
-          docker cp "$container:/site/static/." "$STATIC_DIR/"
-          docker cp "$container:/site/502.html" "$PASSTHROUGH_DIR/502.html"
-          docker cp "$container:/site/robots.txt" "$PASSTHROUGH_DIR/robots.txt"
-          docker cp "$container:/site/resources/icons/." "$ICONS_DIR/"
-          docker rm -f "$container" >/dev/null
-          container=""
-          chmod -R 777 "$STATIC_DIR"
+            $env:GHCR_TOKEN | & docker login ghcr.io -u $env:GHCR_USER --password-stdin
+            if ($LASTEXITCODE -ne 0) {
+              throw "docker login ghcr.io failed with exit code $LASTEXITCODE"
+            }
 
-          # Fixed project name so every CD run targets the same containers.
-          # Also stop leftover interim containers from earlier manual cutovers
-          # (project "thinkcode-runtime") that would otherwise conflict on names.
-          COMPOSE=(docker compose -p thinkcode -f "$COMPOSE_FILE" --env-file "$ENV_FILE")
-          docker compose -p thinkcode-runtime -f "$COMPOSE_FILE" --env-file "$ENV_FILE" down --remove-orphans >/dev/null 2>&1 || true
-          for name in thinkcode-site thinkcode-bridged thinkcode-celery thinkcode-wsevent; do
-            docker rm -f "$name" >/dev/null 2>&1 || true
-          done
-          "${COMPOSE[@]}" down --remove-orphans
-          "${COMPOSE[@]}" up -d --remove-orphans
-          "${COMPOSE[@]}" ps
-          REMOTE_SCRIPT
-          } | ssh -i ~/.ssh/deploy_key -o StrictHostKeyChecking=yes \
-            '${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}' \
-            "read -r token; read -r ENV_B64; read -r COMPOSE_B64; printf '%s\\n' \"\$token\" | docker login ghcr.io -u '${{ github.actor }}' --password-stdin; export ENV_B64 COMPOSE_B64; bash -se -- '$IMAGE'"
-      - name: Remove SSH key
-        if: always()
-        run: rm -f ~/.ssh/deploy_key
+            Invoke-Docker pull $env:IMAGE
+
+            foreach ($sub in @('private-imports', 'media', 'problem_data', 'static', 'static-passthrough', 'icons')) {
+              New-Item -ItemType Directory -Force -Path (Join-Path $dataDir $sub) | Out-Null
+            }
+            New-Item -ItemType Directory -Force -Path (Join-Path $deployDir 'log') | Out-Null
+
+            $env:IMAGE_TAG = $env:IMAGE
+            $env:DEPLOY_ENV_FILE = $envFile
+
+            # Ensure base local infrastructure (nginx network namespace, MariaDB, Redis) is up.
+            Invoke-Docker compose -f $composeFile up -d net db redis
+
+            $dbHealthy = $false
+            for ($i = 0; $i -lt 30; $i++) {
+              $status = (& docker inspect --format '{{.State.Health.Status}}' thinkcode-local-db).Trim()
+              if ($LASTEXITCODE -eq 0 -and $status -eq 'healthy') {
+                $dbHealthy = $true
+                break
+              }
+              Start-Sleep -Seconds 2
+            }
+            if (-not $dbHealthy) {
+              throw 'thinkcode-local-db did not become healthy within 60s'
+            }
+
+            Invoke-Docker run --rm --user root `
+              -v "$(Join-Path $dataDir 'private-imports'):/private-problem-imports" `
+              $env:IMAGE sh -c 'chown dmoj:dmoj /private-problem-imports && chmod 0700 /private-problem-imports'
+
+            Invoke-Docker run --rm --network container:thinkcode-local-nginx --env-file $envFile `
+              $env:IMAGE python3 manage.py check --deploy --fail-level ERROR
+
+            Invoke-Docker run --rm --network container:thinkcode-local-nginx --env-file $envFile `
+              $env:IMAGE python3 manage.py migrate --noinput
+
+            $cid = (& docker create $env:IMAGE).Trim()
+            if ($LASTEXITCODE -ne 0 -or -not $cid) {
+              throw "docker create failed with exit code $LASTEXITCODE"
+            }
+            Invoke-Docker cp "${cid}:/site/static/." (Join-Path $dataDir 'static')
+            Invoke-Docker cp "${cid}:/site/502.html" (Join-Path $dataDir 'static-passthrough\502.html')
+            Invoke-Docker cp "${cid}:/site/robots.txt" (Join-Path $dataDir 'static-passthrough\robots.txt')
+            Invoke-Docker cp "${cid}:/site/resources/icons/." (Join-Path $dataDir 'icons')
+            Invoke-Docker rm -f $cid | Out-Null
+            $cid = $null
+
+            Invoke-Docker compose -f $composeFile up -d --no-deps --force-recreate site bridged celery wsevent
+            Invoke-Docker compose -f $composeFile up -d --no-deps judge
+
+            # Record active non-secret image tag for subsequent manual docker compose runs.
+            [System.IO.File]::WriteAllText((Join-Path $deployDir '.env'), "IMAGE_TAG=$($env:IMAGE)`n", $utf8NoBom)
+
+            $siteOk = $false
+            for ($i = 0; $i -lt 30; $i++) {
+              $code = (& curl.exe -s --max-time 5 -o NUL -w '%{http_code}' -H 'Host: oj.thinkcode.vn' -H 'X-Forwarded-Proto: https' http://127.0.0.1:8090/)
+              if ($LASTEXITCODE -eq 0 -and $code -eq '200') {
+                $siteOk = $true
+                break
+              }
+              Start-Sleep -Seconds 2
+            }
+            if (-not $siteOk) {
+              throw 'Local OJ did not return HTTP 200 on http://127.0.0.1:8090/ within 60s'
+            }
+
+            $judgeOnline = 0
+            for ($i = 0; $i -lt 30; $i++) {
+              $out = ("SELECT count(*) FROM judge_judge WHERE online=1;" | & docker exec -i thinkcode-local-db sh -c 'mariadb -uroot -p$MARIADB_ROOT_PASSWORD thinkcodeoj -N')
+              if ($LASTEXITCODE -eq 0 -and ($out -as [int]) -ge 1) {
+                $judgeOnline = [int]$out
+                break
+              }
+              Start-Sleep -Seconds 2
+            }
+            Write-Host "Site HTTP 200 OK; online judges: $judgeOnline"
+            if ($judgeOnline -lt 1) {
+              throw 'No judge connected (online=1) within 60s'
+            }
+
+            Invoke-Docker compose -f $composeFile ps
+          } finally {
+            if ($cid) {
+              & docker rm -f $cid | Out-Null
+            }
+            if (Test-Path $tmpDir) {
+              Remove-Item -Recurse -Force $tmpDir -ErrorAction SilentlyContinue
+            }
+          }
