@@ -89,10 +89,9 @@ jobs:
           $ErrorActionPreference = 'Stop'
 
           function Invoke-Docker {
-            param([Parameter(ValueFromRemainingArguments = $true)][string[]]$DockerArgs)
-            & docker @DockerArgs
+            & docker @args
             if ($LASTEXITCODE -ne 0) {
-              throw "docker $($DockerArgs -join ' ') failed with exit code $LASTEXITCODE"
+              throw "docker $($args -join ' ') failed with exit code $LASTEXITCODE"
             }
           }
 
