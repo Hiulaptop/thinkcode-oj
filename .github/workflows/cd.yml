@@ -126,10 +126,12 @@ jobs:
             $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
             [System.IO.File]::WriteAllText($envFile, "$prodEnv`n$r2Lines`n", $utf8NoBom)
 
-            $env:GHCR_TOKEN | & docker login ghcr.io -u $env:GHCR_USER --password-stdin
-            if ($LASTEXITCODE -ne 0) {
-              throw "docker login ghcr.io failed with exit code $LASTEXITCODE"
-            }
+            $dockerConfigDir = Join-Path $tmpDir 'docker-config'
+            New-Item -ItemType Directory -Force -Path $dockerConfigDir | Out-Null
+            $authB64 = [Convert]::ToBase64String($utf8NoBom.GetBytes("$($env:GHCR_USER):$($env:GHCR_TOKEN)"))
+            $dockerCfg = (@{ auths = @{ 'ghcr.io' = @{ auth = $authB64 } } } | ConvertTo-Json -Compress)
+            [System.IO.File]::WriteAllText((Join-Path $dockerConfigDir 'config.json'), $dockerCfg, $utf8NoBom)
+            $env:DOCKER_CONFIG = $dockerConfigDir
 
             Invoke-Docker pull $env:IMAGE
 
