@@ -60,7 +60,7 @@ jobs:
 
   deploy:
     needs: build
-    runs-on: [self-hosted, thinkcode-oj-local]
+    runs-on: [self-hosted, thinkcode-oj-desktop]
     environment: production
     permissions:
       contents: read
@@ -125,6 +125,27 @@ jobs:
             $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
             [System.IO.File]::WriteAllText($envFile, "$prodEnv`n$r2Lines`n", $utf8NoBom)
 
+            $dbEnvPath = Join-Path $deployDir 'db.env'
+            if (-not (Test-Path $dbEnvPath)) {
+              $envMap = @{}
+              foreach ($line in ($prodEnv -split "`n")) {
+                if ($line -match '^\s*([^#=]+?)\s*=\s*(.*)$') {
+                  $envMap[$matches[1].Trim()] = $matches[2].Trim()
+                }
+              }
+              $rootPwBytes = New-Object byte[] 24
+              [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($rootPwBytes)
+              $rootPw = [Convert]::ToBase64String($rootPwBytes) -replace '[+/=]', ''
+              $dbEnvContent = @(
+                "MARIADB_ROOT_PASSWORD=$rootPw"
+                "MARIADB_DATABASE=$($envMap['DB_NAME'])"
+                "MARIADB_USER=$($envMap['DB_USER'])"
+                "MARIADB_PASSWORD=$($envMap['DB_PASSWORD'])"
+              ) -join "`n"
+              [System.IO.File]::WriteAllText($dbEnvPath, "$dbEnvContent`n", $utf8NoBom)
+              Write-Host "Bootstrapped $dbEnvPath from PRODUCTION_ENV"
+            }
+
             $dockerConfigDir = Join-Path $tmpDir 'docker-config'
             New-Item -ItemType Directory -Force -Path $dockerConfigDir | Out-Null
             $authB64 = [Convert]::ToBase64String($utf8NoBom.GetBytes("$($env:GHCR_USER):$($env:GHCR_TOKEN)"))
@@ -180,7 +201,12 @@ jobs:
             $cid = $null
 
             Invoke-Docker compose -f $composeFile up -d --no-deps --force-recreate site bridged celery wsevent
-            Invoke-Docker compose -f $composeFile up -d --no-deps judge
+            $hasJudgeCfg = Test-Path (Join-Path $deployDir 'judge\judge.yml')
+            if ($hasJudgeCfg) {
+              Invoke-Docker compose -f $composeFile up -d --no-deps judge
+            } else {
+              Write-Host 'Skipping judge container start (judge\judge.yml not present yet)'
+            }
 
             # Record active non-secret image tag for subsequent manual docker compose runs.
             [System.IO.File]::WriteAllText((Join-Path $deployDir '.env'), "IMAGE_TAG=$($env:IMAGE)`n", $utf8NoBom)
@@ -198,18 +224,22 @@ jobs:
               throw 'Local OJ did not return HTTP 200 on http://127.0.0.1:8090/ within 60s'
             }
 
-            $judgeOnline = 0
-            for ($i = 0; $i -lt 30; $i++) {
-              $out = ("SELECT count(*) FROM judge_judge WHERE online=1;" | & docker exec -i thinkcode-local-db sh -c 'mariadb -uroot -p$MARIADB_ROOT_PASSWORD thinkcodeoj -N')
-              if ($LASTEXITCODE -eq 0 -and ($out -as [int]) -ge 1) {
-                $judgeOnline = [int]$out
-                break
+            if ($hasJudgeCfg) {
+              $judgeOnline = 0
+              for ($i = 0; $i -lt 30; $i++) {
+                $out = ("SELECT count(*) FROM judge_judge WHERE online=1;" | & docker exec -i thinkcode-local-db sh -c 'mariadb -uroot -p$MARIADB_ROOT_PASSWORD thinkcodeoj -N')
+                if ($LASTEXITCODE -eq 0 -and ($out -as [int]) -ge 1) {
+                  $judgeOnline = [int]$out
+                  break
+                }
+                Start-Sleep -Seconds 2
               }
-              Start-Sleep -Seconds 2
-            }
-            Write-Host "Site HTTP 200 OK; online judges: $judgeOnline"
-            if ($judgeOnline -lt 1) {
-              throw 'No judge connected (online=1) within 60s'
+              Write-Host "Site HTTP 200 OK; online judges: $judgeOnline"
+              if ($judgeOnline -lt 1) {
+                throw 'No judge connected (online=1) within 60s'
+              }
+            } else {
+              Write-Host 'Site HTTP 200 OK (judge check skipped during initial bootstrap)'
             }
 
             Invoke-Docker compose -f $composeFile ps
