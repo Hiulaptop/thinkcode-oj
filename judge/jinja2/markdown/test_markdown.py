@@ -114,8 +114,10 @@ class TestMarkdown(SimpleTestCase):
         #  style is not allowed
         self.assertHTMLEqual(markdown('<img style="display: block; margin: 0 auto">', self.BLEACHED_STYLE),
                              '<p><img></p>')
-        self.assertHTMLEqual(markdown('<style>a { color: red; }</style>', self.BLEACHED_STYLE),
-                             '<p>&lt;style&gt;a { color: red; }&lt;/style&gt;</p>')
+        source = '<style>a { color: red; }</style>'
+        tree = fragments_to_tree(markdown(source, self.BLEACHED_STYLE))
+        self.assertEqual(tree.text_content().strip(), source)
+        self.assertFalse(tree.xpath('.//style'))
 
     def test_mathjax_subscripts_survive_markdown_emphasis(self):
         source = (r'Điểm trung bình là ~\frac{a_1 + \dots + a_n}{n}~; '
