@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import yaml
+from botocore.exceptions import ClientError
 from django.contrib.auth.models import Permission
 from django.test import TestCase, override_settings
 
@@ -69,7 +70,16 @@ class FakeR2:
     def __init__(self):
         self.objects = {}
 
-    def put_object(self, Bucket, Key, Body, ContentType):
+    def get_object(self, Bucket, Key):
+        if Key not in self.objects:
+            raise ClientError({'Error': {'Code': 'NoSuchKey'}}, 'GetObject')
+        return {'Body': io.BytesIO(self.objects[Key])}
+
+    def put_object(self, Bucket, Key, Body, ContentType, IfNoneMatch):
+        if IfNoneMatch != '*':
+            raise AssertionError('Expected create-only write')
+        if Key in self.objects:
+            raise ClientError({'Error': {'Code': 'PreconditionFailed'}}, 'PutObject')
         self.objects[Key] = Body
 
 
