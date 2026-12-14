@@ -423,6 +423,9 @@ class AuthoringDataTest(AuthoringTestMixin, TestCase):
     def test_legacy_publish_started_before_adoption_cannot_commit_late_pointer(self):
         import os
         from unittest.mock import Mock, patch
+
+        from botocore.exceptions import ClientError
+
         from judge.problem_authoring.types import AuthoringError
         from judge.utils.problem_releases import publish_problem_to_r2
         problem = self.make_problem()
@@ -434,14 +437,113 @@ class AuthoringDataTest(AuthoringTestMixin, TestCase):
             })
 
         client = Mock()
+        client.get_object.side_effect = ClientError({'Error': {'Code': 'NoSuchKey'}}, 'GetObject')
         client.put_object.side_effect = adopt_during_upload
+        manifest = {'code': problem.code, 'version': 'old', 'sha256': 'a' * 64,
+                    'package': f'releases/{problem.code}/old/package.zip'}
         with patch.dict(os.environ, {'R2_PROBLEMS_BUCKET': 'test'}):
             with patch('judge.utils.problem_releases.r2_client', return_value=client):
-                with patch('judge.utils.problem_releases.build_release', return_value=(
-                        b'old', b'{}', {'sha256': 'a' * 64})):
-                    with self.assertRaises(AuthoringError):
+                with patch('judge.utils.problem_releases.build_release', return_value=(b'old', b'{}', manifest)):
+                    with self.assertRaises(AuthoringError) as error:
                         publish_problem_to_r2(problem.code, 'old')
+        self.assertEqual(error.exception.code, 'authoring_owned')
+        self.assertEqual(client.put_object.call_count, 2)
+        self.assertTrue(all(call.kwargs['IfNoneMatch'] == '*' for call in client.put_object.call_args_list))
         self.assertEqual(ProblemData.objects.get(problem=problem).r2_release_version, '')
+
+    def test_legacy_automatic_release_survives_partial_write_and_skips_conflicting_version(self):
+        import io
+        import os
+        from unittest.mock import Mock, patch
+
+        from botocore.exceptions import ClientError
+
+        from judge.problem_authoring.types import AuthoringError
+        from judge.utils.problem_releases import publish_problem_to_r2
+
+        problem = self.make_problem()
+        data = ProblemData.objects.create(problem=problem, r2_release_version='v1')
+        source = Path(self.temp.name, 'data', problem.code)
+        source.mkdir(parents=True, exist_ok=True)
+        source.joinpath('init.yml').write_text('archive: first.zip')
+        prefix = f'releases/{problem.code}/'
+        package_key = f'{prefix}v2/package.zip'
+        manifest_key = f'{prefix}v2/manifest.json'
+        objects = {}
+        fail_manifest = True
+
+        def get_object(*, Bucket, Key):
+            if Key not in objects:
+                raise ClientError({'Error': {'Code': 'NoSuchKey'}}, 'GetObject')
+            return {'Body': io.BytesIO(objects[Key])}
+
+        def put_object(*, Bucket, Key, Body, ContentType, IfNoneMatch):
+            self.assertEqual(IfNoneMatch, '*')
+            if Key in objects:
+                raise ClientError({'Error': {'Code': 'PreconditionFailed'}}, 'PutObject')
+            if Key == manifest_key and fail_manifest:
+                raise ClientError({'Error': {'Code': 'ServiceUnavailable'}}, 'PutObject')
+            objects[Key] = Body
+
+        client = Mock()
+        client.get_object.side_effect = get_object
+        client.put_object.side_effect = put_object
+        client.get_paginator.return_value.paginate.return_value = [{'CommonPrefixes': [{'Prefix': f'{prefix}v3/'}]}]
+        with patch.dict(os.environ, {'R2_PROBLEMS_BUCKET': 'test'}), \
+                patch('judge.utils.problem_releases.r2_client', return_value=client):
+            with self.assertRaises(ClientError):
+                publish_problem_to_r2(problem.code)
+            data.refresh_from_db()
+            self.assertEqual(data.r2_release_version, 'v1')
+            self.assertIn(package_key, objects)
+            self.assertNotIn(manifest_key, objects)
+
+            fail_manifest = False
+            manifest = publish_problem_to_r2(problem.code)
+            self.assertEqual(manifest['version'], 'v2')
+            data.refresh_from_db()
+            self.assertEqual(data.r2_release_sha256, manifest['sha256'])
+            self.assertEqual(data.r2_release_version, 'v2')
+
+            conflict_key = f'{prefix}v3/package.zip'
+            objects[conflict_key] = b'incomplete older release'
+            source.joinpath('init.yml').write_text('archive: updated.zip')
+            with self.assertRaises(AuthoringError) as error:
+                publish_problem_to_r2(problem.code, 'v3')
+            self.assertEqual(error.exception.code, 'release_conflict')
+            data.refresh_from_db()
+            self.assertEqual(data.r2_release_version, 'v2')
+
+            self.assertEqual(publish_problem_to_r2(problem.code)['version'], 'v4')
+            self.assertEqual(objects[conflict_key], b'incomplete older release')
+            data.refresh_from_db()
+            self.assertEqual(data.r2_release_version, 'v4')
+
+    def test_legacy_automatic_release_cannot_replace_a_newer_active_version(self):
+        from unittest.mock import patch
+
+        from judge.problem_authoring.types import AuthoringError
+        from judge.utils.problem_releases import publish_problem_to_r2
+
+        problem = self.make_problem()
+        data = ProblemData.objects.create(problem=problem, r2_release_version='v1')
+        manifest = {'code': problem.code, 'version': 'v2', 'sha256': 'a' * 64,
+                    'package': f'releases/{problem.code}/v2/package.zip'}
+
+        def finish_upload(*args):
+            ProblemData.objects.filter(pk=data.pk).update(r2_release_version='v3', r2_release_sha256='b' * 64)
+            return manifest
+
+        with patch('judge.utils.problem_releases.build_release', return_value=(b'old', b'{}', manifest)), \
+                patch('judge.utils.problem_releases.r2_client'), \
+                patch('judge.utils.problem_releases._problems_bucket'), \
+                patch('judge.utils.problem_releases.store_release', side_effect=finish_upload):
+            with self.assertRaises(AuthoringError) as error:
+                publish_problem_to_r2(problem.code)
+        self.assertEqual(error.exception.code, 'release_superseded')
+        data.refresh_from_db()
+        self.assertEqual(data.r2_release_version, 'v3')
+        self.assertEqual(data.r2_release_sha256, 'b' * 64)
 
     def test_untracked_prepared_file_is_not_published_or_activated(self):
         from unittest.mock import patch

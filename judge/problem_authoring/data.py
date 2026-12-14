@@ -19,7 +19,7 @@ from judge.problem_authoring.advanced import begin_external_data_change  # noqa:
 from judge.problem_authoring.storage import sync_artifact_directory, sync_directory, upload_path
 from judge.problem_authoring.types import AuthoringError, ConflictError
 from judge.utils.problem_data import ProblemDataCompiler
-from judge.utils.problem_releases import build_release, r2_client
+from judge.utils.problem_releases import build_release, r2_client, store_release
 
 
 logger = logging.getLogger(__name__)
@@ -28,42 +28,7 @@ TERMINAL_SUBMISSIONS = ('D', 'CE', 'IE', 'AB')
 
 def upload_release(source_dir, code, version):
     package, manifest_bytes, manifest = build_release(source_dir, code, version)
-    client = r2_client()
-    bucket = os.environ['R2_PROBLEMS_BUCKET']
-    key = manifest['package']
-    from botocore.exceptions import ClientError
-    try:
-        response = client.get_object(Bucket=bucket, Key=key.rsplit('/', 1)[0] + '/manifest.json')
-        existing = json.loads(response['Body'].read())
-    except ClientError as exc:
-        if exc.response.get('Error', {}).get('Code') not in ('NoSuchKey', '404', 'NotFound'):
-            raise
-    else:
-        if any(existing.get(field) != manifest[field] for field in ('sha256', 'code', 'version', 'package')):
-            raise AuthoringError('release_conflict', 'Release contents differ from the prepared operation.')
-        try:
-            body = client.get_object(Bucket=bucket, Key=key)['Body']
-        except ClientError as exc:
-            if exc.response.get('Error', {}).get('Code') in ('NoSuchKey', '404', 'NotFound'):
-                raise AuthoringError('release_conflict', 'Existing release package is unavailable.') from exc
-            raise
-        digest = hashlib.sha256()
-        size = 0
-        try:
-            for chunk in iter(lambda: body.read(65536), b''):
-                size += len(chunk)
-                if size > len(package):
-                    raise AuthoringError('release_conflict', 'Existing release package exceeds expected size.')
-                digest.update(chunk)
-        finally:
-            body.close()
-        if size != len(package) or digest.hexdigest() != manifest['sha256']:
-            raise AuthoringError('release_conflict', 'Existing release package checksum does not match.')
-        return existing
-    client.put_object(Bucket=bucket, Key=key, Body=package, ContentType='application/zip')
-    client.put_object(Bucket=bucket, Key=key.rsplit('/', 1)[0] + '/manifest.json', Body=manifest_bytes,
-                      ContentType='application/json')
-    return manifest
+    return store_release(r2_client(), os.environ['R2_PROBLEMS_BUCKET'], package, manifest_bytes, manifest)
 
 
 def _operation_paths(operation):
