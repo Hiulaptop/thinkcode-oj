@@ -4,6 +4,7 @@ import os
 import shutil
 import tempfile
 import zipfile
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -12,6 +13,13 @@ from botocore.exceptions import ClientError
 from django.conf import settings
 from django.db import transaction
 from django.utils import timezone as django_timezone
+
+from judge.problem_authoring.types import AuthoringError
+
+
+_MISSING_OBJECT = ('NoSuchKey', '404', 'NotFound')
+_EXISTING_OBJECT = ('PreconditionFailed', '412')
+_MAX_AUTO_RELEASE_ATTEMPTS = 3
 
 
 def release_key(code, version):
@@ -44,17 +52,23 @@ def _problems_bucket():
     return os.environ['R2_PROBLEMS_BUCKET']
 
 
-def next_release_version(code):
-    from judge.models import ProblemData
-
-    data = ProblemData.objects.filter(problem__code=code).first()
-    if data and data.r2_release_version.startswith('v'):
+def _version_number(version):
+    if version.startswith('v'):
         try:
-            current = int(data.r2_release_version[1:])
-            return f'v{current + 1}'
+            return int(version[1:])
         except ValueError:
             pass
-    return 'v1'
+    return None
+
+
+def _stored_release_versions(client, bucket, code):
+    prefix = f'releases/{code}/'
+    paginator = client.get_paginator('list_objects_v2')
+    for page in paginator.paginate(Bucket=bucket, Prefix=prefix, Delimiter='/'):
+        for entry in page.get('CommonPrefixes', []):
+            version = entry['Prefix'][len(prefix):].rstrip('/')
+            if version:
+                yield version
 
 
 def build_release(source_dir, code, version):
@@ -81,30 +95,109 @@ def build_release(source_dir, code, version):
         return package_path.read_bytes(), json.dumps(manifest, sort_keys=True).encode(), manifest
 
 
+def _read_release_object(client, bucket, key):
+    try:
+        return client.get_object(Bucket=bucket, Key=key)['Body']
+    except ClientError as exc:
+        if exc.response.get('Error', {}).get('Code') in _MISSING_OBJECT:
+            return None
+        raise
+
+
+def _create_release_object(client, bucket, key, body, content_type):
+    try:
+        client.put_object(Bucket=bucket, Key=key, Body=body, ContentType=content_type, IfNoneMatch='*')
+    except ClientError as exc:
+        if exc.response.get('Error', {}).get('Code') in _EXISTING_OBJECT:
+            return False
+        raise
+    return True
+
+
+def _verify_stored_package(client, bucket, manifest, expected_size):
+    body = _read_release_object(client, bucket, manifest['package'])
+    if body is None:
+        raise AuthoringError('release_conflict', 'Existing release package is unavailable.')
+    digest = hashlib.sha256()
+    size = 0
+    with closing(body):
+        for chunk in iter(lambda: body.read(65536), b''):
+            size += len(chunk)
+            if size > expected_size:
+                raise AuthoringError('release_conflict', 'Existing release package exceeds expected size.')
+            digest.update(chunk)
+    if size != expected_size or digest.hexdigest() != manifest['sha256']:
+        raise AuthoringError('release_conflict', 'Existing release package checksum does not match.')
+
+
+def store_release(client, bucket, package, manifest_bytes, manifest):
+    """Create the archive first and publish its manifest once both writers agree on the contents."""
+    package_key = manifest['package']
+    manifest_key = f"{release_key(manifest['code'], manifest['version'])}/manifest.json"
+    existing = _read_release_object(client, bucket, manifest_key)
+    if existing is None:
+        if not _create_release_object(client, bucket, package_key, package, 'application/zip'):
+            _verify_stored_package(client, bucket, manifest, len(package))
+        if _create_release_object(client, bucket, manifest_key, manifest_bytes, 'application/json'):
+            return manifest
+        existing = _read_release_object(client, bucket, manifest_key)
+
+    if existing is None:
+        raise AuthoringError('release_conflict', 'Existing release manifest is unavailable.')
+    try:
+        with closing(existing):
+            stored_manifest = json.load(existing)
+    except ValueError as exc:
+        raise AuthoringError('release_conflict', 'Existing release manifest is invalid.') from exc
+    identity = ('sha256', 'code', 'version', 'package')
+    if not isinstance(stored_manifest, dict) or any(
+        stored_manifest.get(field) != manifest[field] for field in identity
+    ):
+        raise AuthoringError('release_conflict', 'Release contents differ from the prepared operation.')
+    _verify_stored_package(client, bucket, manifest, len(package))
+    return stored_manifest
+
+
 def publish_problem_to_r2(code, version=None):
     """Upload local problem data to R2 and record release metadata on ProblemData.
 
-    This is the "write" half of the R2 release mechanism: it always creates a
-    brand-new, immutable, sha256-verified version (never overwrites an
-    existing one in place), and points ProblemData at it. Call this any time
+    This creates a release or reuses matching stored contents,
+    and points ProblemData at it. Call this any time
     local test data (including test case points) changes and the change
     needs to reach judges that grade from R2.
     """
     from judge.models import Problem, ProblemAuthoringState, ProblemData
-    from judge.problem_authoring.types import AuthoringError
 
     if ProblemAuthoringState.objects.filter(problem__code=code).exists():
         raise AuthoringError('authoring_owned', 'Use the shared data operation to synchronize this problem.')
-    version = version or next_release_version(code)
+    automatic = not version
+    original_version = ''
+    if automatic:
+        original_version = (
+            ProblemData.objects.filter(problem__code=code).values_list('r2_release_version', flat=True).first() or ''
+        )
+        version = f'v{(_version_number(original_version) or 0) + 1}'
+    version_limit = ProblemData._meta.get_field('r2_release_version').max_length
+    if len(version) > version_limit:
+        raise AuthoringError('invalid_release_version', 'Release version exceeds the supported length.')
     source_dir = os.path.join(settings.DMOJ_PROBLEM_DATA_ROOT, code)
     package, manifest_bytes, manifest = build_release(source_dir, code, version)
     client = r2_client()
-    prefix = release_key(code, version)
     bucket = _problems_bucket()
-    package_key = f'{prefix}/package.zip'
-    client.put_object(Bucket=bucket, Key=package_key, Body=package, ContentType='application/zip')
-    client.put_object(Bucket=bucket, Key=f'{prefix}/manifest.json', Body=manifest_bytes,
-                      ContentType='application/json')
+    for attempt in range(_MAX_AUTO_RELEASE_ATTEMPTS):
+        try:
+            manifest = store_release(client, bucket, package, manifest_bytes, manifest)
+            break
+        except AuthoringError as exc:
+            if not automatic or exc.code != 'release_conflict' or attempt == _MAX_AUTO_RELEASE_ATTEMPTS - 1:
+                raise
+            occupied = (_version_number(name) or 0 for name in _stored_release_versions(client, bucket, code)
+                        if len(name) <= version_limit)
+            version = f'v{max(_version_number(version), max(occupied, default=0)) + 1}'
+            if len(version) > version_limit:
+                raise AuthoringError('invalid_release_version', 'No higher release version fits the supported length.')
+            manifest.update(version=version, package=f'{release_key(code, version)}/package.zip')
+            manifest_bytes = json.dumps(manifest, sort_keys=True).encode()
 
     with transaction.atomic():
         problem = Problem.objects.select_for_update().filter(code=code).first()
@@ -112,9 +205,16 @@ def publish_problem_to_r2(code, version=None):
             if ProblemAuthoringState.objects.filter(problem=problem).exists():
                 raise AuthoringError('authoring_owned', 'A shared data operation superseded this release job.')
             data, _ = ProblemData.objects.get_or_create(problem=problem)
+            if automatic and data.r2_release_version != original_version:
+                active_release = (data.r2_release_version, data.r2_release_sha256, data.r2_release_key)
+                if active_release == (version, manifest['sha256'], manifest['package']):
+                    return manifest
+                active_number = _version_number(data.r2_release_version)
+                if active_number is None or active_number >= _version_number(version):
+                    raise AuthoringError('release_superseded', 'Another release became active during publication.')
             data.r2_release_version = version
             data.r2_release_sha256 = manifest['sha256']
-            data.r2_release_key = package_key
+            data.r2_release_key = manifest['package']
             data.r2_released_at = django_timezone.now()
             data.save(update_fields=[
                 'r2_release_version', 'r2_release_sha256', 'r2_release_key', 'r2_released_at',
@@ -138,15 +238,10 @@ def list_releases(code):
     """
     client = r2_client()
     bucket = _problems_bucket()
-    prefix = f'releases/{code}/'
-    paginator = client.get_paginator('list_objects_v2')
-    releases = {}
-    for page in paginator.paginate(Bucket=bucket, Prefix=prefix, Delimiter='/'):
-        for entry in page.get('CommonPrefixes', []):
-            # entry['Prefix'] looks like 'releases/{code}/{version}/'
-            version = entry['Prefix'][len(prefix):].rstrip('/')
-            if version:
-                releases[version] = {'version': version, 'package_key': f'releases/{code}/{version}/package.zip'}
+    releases = {
+        version: {'version': version, 'package_key': f'{release_key(code, version)}/package.zip'}
+        for version in _stored_release_versions(client, bucket, code)
+    }
     # Fill in size/last_modified for the package object of each version found above.
     for info in releases.values():
         try:
