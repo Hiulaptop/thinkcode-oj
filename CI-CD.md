@@ -46,7 +46,7 @@ sudo usermod -aG docker opencode
 mkdir -p /home/opencode/thinkcode-deploy
 ```
 
-Khi CI tren branch `deploy` thanh cong, `cd.yml` se:
+Chi deploy tu `master`: khi CI cua `master` xanh, chay tay workflow `cd` tren `master`. Branch khac bi bo qua. `cd.yml` se:
 
 ```text
 checkout dung commit da test
